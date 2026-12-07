@@ -337,7 +337,6 @@ $("#dlg").onclose = () => $("#vid").pause();
 poll();
 </script></body></html>
 """
-
 if __name__ == "__main__":
     host, port = os.environ.get("HOST", "127.0.0.1"), int(os.environ.get("PORT", "8080"))
     print(f"Downly running at http://{host}:{port}\nSaving to: {FOLDER}")

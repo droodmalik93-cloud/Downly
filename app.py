@@ -12,19 +12,33 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 import threading
 import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
-import yt_dlp
+if not os.environ.get("NO_UPDATE"):  # sites change often; keep yt-dlp fresh (set NO_UPDATE=1 to skip)
+    print("Checking for yt-dlp updates...")
+    try:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-U", "-q", "--retries", "0",
+                        "--timeout", "10", "yt-dlp[default]"], timeout=90,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception:
+        pass
+
+import yt_dlp  # noqa: E402
 from flask import Flask, Response, abort, jsonify, request, send_from_directory
 
 FOLDER = Path(__file__).resolve().parent / "Downly"
 FOLDER.mkdir(exist_ok=True)
 MEDIA = {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3"}
 HAS_FFMPEG = shutil.which("ffmpeg") is not None
+THUMBS = FOLDER / ".thumbs"
+THUMBS.mkdir(exist_ok=True)
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 PLATFORMS = {
     "youtube.com": "YouTube", "youtu.be": "YouTube",
@@ -62,13 +76,12 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
 
-def snapchat_spotlight(url):
+def snapchat_spotlight(url, ydl):
     """yt-dlp does not understand snapchat.com/t/... or /@user/spotlight/... links, so read the
     page ourselves (following redirects), find the video file, and hand it to yt-dlp as mp4."""
-    req = Request(url, headers={"User-Agent": UA, "Accept-Language": "en"})
-    resp = urlopen(req, timeout=25)
+    resp = ydl.urlopen(url)  # yt-dlp's own browser-like request (plain urllib got refused with 404)
     page = resp.read().decode("utf-8", "replace")
-    url = resp.geturl()  # final address after redirects
+    url = resp.url  # final address after redirects
     m = (re.search(r'"contentUrl"\s*:\s*"(https?:[^"]+)"', page)
          or re.search(r'<meta[^>]+property="og:video(?::url)?"[^>]+content="([^"]+)"', page))
     if not m:
@@ -81,7 +94,22 @@ def snapchat_spotlight(url):
     vid = re.sub(r"\W+", "", url.split("?")[0].rstrip("/").rsplit("/", 1)[-1])[-16:] or "snap"
     return {"id": vid, "title": html.unescape(t.group(1)) if t else "Snapchat Spotlight",
             "url": html.unescape(media), "ext": "mp4", "extractor": "Snapchat",
-            "extractor_key": "Snapchat", "http_headers": {"User-Agent": UA}}
+            "extractor_key": "Snapchat"}
+
+
+IG_LINK = re.compile(r"instagram\.com/(?:[^/?#]+/)?(?:reels?|p|tv)/([\w-]+)", re.I)
+
+
+def instagram_embed(url, ydl):
+    """Fallback for PUBLIC Instagram posts when yt-dlp is blocked: read the public embed page."""
+    code = IG_LINK.search(url).group(1)
+    page = ydl.urlopen(f"https://www.instagram.com/p/{code}/embed/captioned/").read().decode("utf-8", "replace")
+    m = re.search(r'video_url\\*"\s*:\s*\\*"(https?:.+?)\\*"', page)
+    if not m:
+        raise ValueError("No public video found in this Instagram post")
+    media = re.sub(r"\\+/", "/", re.sub(r"\\+u0026", "&", m.group(1)))
+    return {"id": code, "title": f"Instagram {code}", "url": html.unescape(media), "ext": "mp4",
+            "extractor": "Instagram", "extractor_key": "Instagram"}
 
 
 jobs = {}
@@ -96,11 +124,15 @@ def run(job, url, kind):
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
             if total:
                 job["progress"] = round(d["downloaded_bytes"] * 100 / total)
+            job["speed"] = d.get("speed") or 0
 
     opts = {
         "outtmpl": str(FOLDER / "%(title).80s [%(id)s].%(ext)s"),
         "progress_hooks": [hook],
         "noplaylist": True,
+        "concurrent_fragment_downloads": 4,
+        "socket_timeout": 20,
+        "retries": 5,
         "quiet": True,
         "no_warnings": True,
         "windowsfilenames": True,
@@ -109,14 +141,28 @@ def run(job, url, kind):
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             if SNAP_USER_LINK.search(url):
-                info = ydl.process_ie_result(snapchat_spotlight(url), download=True)
+                info = ydl.process_ie_result(snapchat_spotlight(url, ydl), download=True)
             else:
-                info = ydl.extract_info(url, download=True)
+                try:
+                    info = ydl.extract_info(url, download=True)
+                except Exception as first:
+                    if not IG_LINK.search(url):
+                        raise
+                    try:  # Instagram blocked yt-dlp: try the public embed page instead
+                        info = ydl.process_ie_result(instagram_embed(url, ydl), download=True)
+                    except Exception:
+                        raise first
         job["platform"] = job["platform"] or info.get("extractor_key")
         job["status"] = "done"
     except Exception as e:  # show a readable reason instead of crashing
         job["status"] = "error"
-        job["error"] = re.sub(r"\x1b\[[0-9;]*m", "", str(e)).replace("ERROR: ", "")[:160]
+        msg = re.sub(r"\x1b\[[0-9;]*m", "", str(e)).replace("ERROR: ", "")
+        if "HTTP Error 404" in msg:
+            msg = "The site says this page was not found (404). The link may be deleted, expired or incomplete."
+        elif re.search(r"empty media|log ?in|logged|sign in|private|rate.?limit|restricted|cookies", msg, re.I):
+            msg = ("This post needs a login (private, restricted or temporarily blocked). "
+                   "Public posts work with just a link. Try again in a few minutes.")
+        job["error"] = msg[:200]
 
 
 app = Flask(__name__)
@@ -142,7 +188,7 @@ def download():
     if kind == "audio" and not HAS_FFMPEG:
         return jsonify(error="MP3 needs ffmpeg. Install it, or pick a video quality."), 400
     job = dict(id=uuid.uuid4().hex[:8], title=url, platform=platform_of(url),
-               status="downloading", progress=0, error=None)
+               status="downloading", progress=0, speed=0, error=None)
     jobs[job["id"]] = job
     threading.Thread(target=run, args=(job, url, kind), daemon=True).start()
     return jsonify(job)
@@ -169,12 +215,33 @@ def files(name):
     return send_from_directory(FOLDER, name, as_attachment=bool(request.args.get("dl")))
 
 
+@app.get("/thumb/<path:name>")
+def thumb(name):
+    p = (FOLDER / name).resolve()
+    t = THUMBS / (p.name + ".jpg")
+    if p.parent != FOLDER or not p.is_file():
+        abort(404)
+    if not t.exists() and HAS_FFMPEG:
+        for ss in ("1", "0"):  # second try for clips shorter than 1 second
+            subprocess.run(["ffmpeg", "-y", "-ss", ss, "-i", str(p), "-frames:v", "1",
+                            "-vf", "scale=240:-2", str(t)],
+                           capture_output=True, timeout=40, creationflags=NO_WINDOW)
+            if t.exists():
+                break
+    if not t.exists():
+        abort(404)
+    r = send_from_directory(THUMBS, t.name)
+    r.headers["Cache-Control"] = "max-age=86400"
+    return r
+
+
 @app.delete("/files/<path:name>")
 def delete(name):
     p = (FOLDER / name).resolve()
     if p.parent != FOLDER or not p.is_file():
         abort(404)
     p.unlink()
+    (THUMBS / (p.name + ".jpg")).unlink(missing_ok=True)
     return jsonify(ok=True)
 
 
@@ -303,7 +370,7 @@ async function poll() {
     <div class="t">${esc(j.title)}</div>
     ${j.status === "error"
       ? `<div class="s err">${esc(j.error)}</div>`
-      : `<div class="s">${esc(j.platform || "Link")} &bull; ${j.progress}%</div><div class="bar"><b style="width:${j.progress}%"></b></div>`}
+      : `<div class="s">${esc(j.platform || "Link")} &bull; ${j.progress || j.speed ? j.progress + "%" + (j.speed ? " &bull; " + (j.speed / 1e6).toFixed(1) + " MB/s" : "") : "Getting video info..."}</div><div class="bar"><b style="width:${j.progress}%"></b></div>`}
     </div>${j.status === "error" ? `<div class="act"><button data-dismiss="${j.id}" aria-label="Dismiss">&#10005;</button></div>` : ""}</div>`).join("");
 
   const sig = JSON.stringify(s.files);
@@ -313,7 +380,7 @@ async function poll() {
       const u = "/files/" + encodeURIComponent(f.name);
       const title = f.name.replace(/ \[[^\]]+\](\.\w+)$/, "$1");
       return `<div class="card">
-        ${f.audio ? `<div class="thumb">&#9835;</div>` : `<video class="thumb" src="${u}#t=0.5" preload="metadata" muted playsinline></video>`}
+        ${f.audio ? `<div class="thumb">&#9835;</div>` : `<img class="thumb" src="/thumb/${encodeURIComponent(f.name)}" loading="lazy" alt="" onerror="this.style.visibility='hidden'">`}
         <div class="info"><div class="t">${esc(title)}</div><div class="s">${size(f.size)} &bull; Completed</div></div>
         <div class="act">
           <button class="play" data-play="${esc(f.name)}" data-audio="${f.audio}" aria-label="Play">&#9654;</button>
@@ -333,10 +400,11 @@ document.addEventListener("click", async e => {
   if (b.dataset.dismiss) { await fetch("/api/dismiss/" + b.dataset.dismiss, {method: "POST"}); poll(); }
 });
 $("#close").onclick = () => { $("#vid").pause(); $("#dlg").close(); };
-$("#dlg").onclose = () => $("#vid").pause();
+$("#dlg").onclose = () => { const v = $("#vid"); v.pause(); v.removeAttribute("src"); v.load(); };
 poll();
 </script></body></html>
 """
+
 if __name__ == "__main__":
     host, port = os.environ.get("HOST", "127.0.0.1"), int(os.environ.get("PORT", "8080"))
     print(f"Downly running at http://{host}:{port}\nSaving to: {FOLDER}")
